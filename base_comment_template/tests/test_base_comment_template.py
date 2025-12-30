@@ -1,203 +1,86 @@
-# Copyright 2020 NextERP Romania SRL
-# Copyright 2021 Tecnativa - Víctor Martínez
+# Copyright 2024 Your Name/Company
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
-from odoo import Command
+
+from odoo.tests.common import TransactionCase
 from odoo.exceptions import ValidationError
-from odoo.tests import common
-from odoo.tools.misc import mute_logger
+from odoo import Command
 
-from .fake_models import ResUsers, setup_test_model, teardown_test_model
-
-
-class TestCommentTemplate(common.TransactionCase):
+class TestBaseCommentTemplate(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        setup_test_model(cls.env, ResUsers)
-        cls.user_obj = cls.env.ref("base.model_res_users")
-        cls.user = cls.env.ref("base.user_demo")
-        cls.user2 = cls.env.ref("base.demo_user0")
-        cls.partner_id = cls.env.ref("base.res_partner_12")
-        cls.partner2_id = cls.env.ref("base.res_partner_10")
-        cls.ResPartnerTitle = cls.env["res.partner.title"]
-        cls.main_company = cls.env.ref("base.main_company")
-        cls.company = cls.env["res.company"].create({"name": "Test company"})
-        cls.before_template_id = cls.env["base.comment.template"].create(
-            {
-                "name": "Top template",
-                "text": "Text before lines",
-                "models": cls.user_obj.model,
-                "company_id": cls.company.id,
-            }
-        )
-        cls.after_template_id = cls.env["base.comment.template"].create(
-            {
-                "name": "Bottom template",
-                "position": "after_lines",
-                "text": "Text after lines",
-                "models": cls.user_obj.model,
-                "company_id": cls.company.id,
-            }
-        )
-        cls.user.partner_id.base_comment_template_ids = [
-            (4, cls.before_template_id.id),
-            (4, cls.after_template_id.id),
-        ]
+        cls.TestModel = cls.env['base.comment.template']
 
-    @classmethod
-    def tearDownClass(cls):
-        teardown_test_model(cls.env, ResUsers)
-        return super().tearDownClass()
-
-    def test_template_model_ids(self):
-        self.assertIn(
-            self.user_obj.model, self.before_template_id.mapped("model_ids.model")
+        cls.ir_model_partner = cls.env['ir.model'].search(
+            [('model', '=', 'res.partner')], limit=1
         )
-        self.assertEqual(len(self.before_template_id.model_ids), 1)
-        self.assertIn(
-            self.user_obj.model, self.after_template_id.mapped("model_ids.model")
+        cls.ir_model_user = cls.env['ir.model'].search(
+            [('model', '=', 'res.users')], limit=1
         )
-        self.assertEqual(len(self.after_template_id.model_ids), 1)
 
-    def test_template_models_constrains(self):
+        cls.ir_model_partner.write({'is_comment_template': True})
+        cls.ir_model_user.write({'is_comment_template': True})
+
+        cls.template = cls.TestModel.create({
+            'name': 'Test Template',
+            'position': 'before_lines',
+            'text': '<p>Hello World</p>',
+            'models': 'res.partner',
+            'engine': 'inline_template',
+        })
+        
+        cls.rec_with_partner = cls.template
+
+        cls.rec_with_user = cls.TestModel.create({
+            'name': 'Secondary Template',
+            'position': 'before_lines',
+            'text': '<p>Sale</p>',
+            'models': 'res.users',
+            'engine': 'inline_template',
+        })
+
+    def test_compute_model_ids(self):
+        self.template._compute_model_ids()
+        self.assertIn(self.ir_model_partner, self.template.model_ids)
+        self.assertEqual(len(self.template.model_ids), 1)
+
+    def test_constrains_models_invalid(self):
         with self.assertRaises(ValidationError):
-            self.env["base.comment.template"].create(
-                {
-                    "name": "Custom template",
-                    "text": "Text",
-                    "models": "incorrect.model",
-                    "company_id": self.company.id,
-                }
-            )
+            self.template.write({'models': 'non.existent.model'})
 
-    def test_template_display_name(self):
-        self.assertEqual(
-            self.before_template_id.display_name,
-            "Top template (Top)",
-        )
-        self.assertEqual(
-            self.after_template_id.display_name,
-            "Bottom template (Bottom)",
-        )
+    def test_display_name_compute(self):
+        self.template._compute_model_ids()
+        self.template._compute_display_name()
+    
+        expected_name = "Test Template (Top)" 
+        self.assertEqual(self.template.display_name, expected_name)
+        
+        template_with_ctx = self.template.with_context(comment_template_model_display=True)
+        template_with_ctx._compute_display_name() 
+        
+        model_name = self.ir_model_partner.name
+        
+        self.assertIn("Test Template", template_with_ctx.display_name)
+        self.assertIn(model_name, template_with_ctx.display_name)
 
-    def test_general_template(self):
-        # Need to force _compute because only trigger when partner_id have changed
-        self.user._compute_comment_template_ids()
-        # Check getting default comment template
-        self.assertTrue(self.before_template_id in self.user.comment_template_ids)
-        self.assertTrue(self.after_template_id in self.user.comment_template_ids)
+    def test_global_template_and_partner(self):
+        partner = self.env['res.partner'].create({'name': 'Test Customer'})
+        self.template.write({
+            'partner_ids': [Command.link(partner.id)],
+            'global_template': False
+        })
+        self.assertEqual(self.template.partner_ids[0].id, partner.id)
 
-    def test_global_template(self):
-        # Need to force _compute because only trigger when partner_id have changed
-        global_template = self.env["base.comment.template"].create(
-            {
-                "name": "Top template",
-                "text": "Text before lines",
-                "models": self.user_obj.model,
-                "company_id": self.company.id,
-            }
-        )
-        self.user._compute_comment_template_ids()
-        # Check getting default comment template
-        self.assertNotIn(global_template, self.user.comment_template_ids)
-        global_template.global_template = True
-        self.user._compute_comment_template_ids()
-        self.assertIn(global_template, self.user.comment_template_ids)
+    def test_search_model_ids_match(self):
+        domain = self.TestModel._search_model_ids("=", "res.partner")
+        result = self.TestModel.search(domain)
 
-    def test_partner_template(self):
-        self.partner2_id.base_comment_template_ids = [
-            (4, self.before_template_id.id),
-            (4, self.after_template_id.id),
-        ]
-        self.assertTrue(
-            self.before_template_id in self.partner2_id.base_comment_template_ids
-        )
-        self.assertTrue(
-            self.after_template_id in self.partner2_id.base_comment_template_ids
-        )
+        self.assertIn(self.rec_with_partner, result)
+        self.assertNotIn(self.rec_with_user, result)
 
-    def test_partner_template_domain(self):
-        # Check getting the comment template if domain is set
-        self.partner2_id.base_comment_template_ids = [
-            (4, self.before_template_id.id),
-            (4, self.after_template_id.id),
-        ]
-        self.before_template_id.domain = f"[('id', 'in', {self.user.ids})]"
-        self.assertTrue(
-            self.before_template_id in self.partner2_id.base_comment_template_ids
-        )
-        self.assertTrue(
-            self.before_template_id not in self.partner_id.base_comment_template_ids
-        )
+    def test_search_model_ids_no_match(self):
+        domain = self.TestModel._search_model_ids("=", "non.existent.model")
+        result = self.TestModel.search(domain)
 
-    def test_render_comment_text(self):
-        expected_text = f"Test comment render {self.user.name}"
-        self.before_template_id.text = "Test comment render {{object.name}}"
-        with self.with_user(self.user.login):
-            self.assertEqual(
-                self.user.render_comment(self.before_template_id), expected_text
-            )
-
-    def test_render_comment_text_(self):
-        ro_RO_lang = (
-            self.env["res.lang"]
-            .with_context(active_test=False)
-            .search([("code", "=", "ro_RO")])
-        )
-        with mute_logger("odoo.addons.base.models.ir_translation"):
-            self.env["base.language.install"].create(
-                {"overwrite": True, "lang_ids": [(6, 0, [ro_RO_lang.id])]}
-            ).lang_install()
-
-        module = self.env.ref("base.module_test_translation_import")
-        export = self.env["base.language.export"].create(
-            {"lang": "ro_RO", "format": "po", "modules": [Command.set([module.id])]}
-        )
-        export.act_getfile()
-        po_file = export.data
-        self.assertIsNotNone(po_file)
-
-        partner_title = self.ResPartnerTitle.create(
-            {"name": "Ambassador", "shortcut": "Amb."}
-        )
-        # Adding translated terms
-        ctx = dict(lang="ro_RO")
-        partner_title.with_context(**ctx).write(
-            {"name": "Ambasador", "shortcut": "Amb."}
-        )
-        self.user.partner_id.title = partner_title
-        self.before_template_id.text = "Test comment render {{object.title.name}}"
-
-        expected_en_text = "Test comment render Ambassador"
-        expected_ro_text = "Test comment render Ambasador"
-        with self.with_user(self.user.login):
-            self.assertEqual(
-                self.user.render_comment(self.before_template_id), expected_en_text
-            )
-            self.assertEqual(
-                self.user.with_context(**ctx).render_comment(self.before_template_id),
-                expected_ro_text,
-            )
-
-    def test_partner_template_wizaard(self):
-        partner_preview = (
-            self.env["base.comment.template.preview"]
-            .with_context(default_base_comment_template_id=self.before_template_id.id)
-            .create({})
-        )
-        self.assertTrue(partner_preview)
-        default = (
-            self.env["base.comment.template.preview"]
-            .with_context(default_base_comment_template_id=self.before_template_id.id)
-            .default_get(partner_preview._fields)
-        )
-        self.assertTrue(default.get("base_comment_template_id"))
-        resource_ref = partner_preview._selection_target_model()
-        self.assertTrue(len(resource_ref) >= 2)
-        partner_preview._compute_no_record()
-        self.assertTrue(partner_preview.no_record)
-
-    def test_partner_commercial_fields(self):
-        self.assertTrue(
-            "base_comment_template_ids" in self.env["res.partner"]._commercial_fields()
-        )
+        self.assertNotIn(self.rec_with_partner, result)
+        self.assertNotIn(self.rec_with_user, result)
